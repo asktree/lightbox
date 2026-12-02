@@ -1,0 +1,10 @@
+{
+  "name": "@lightbox/domibox",
+  "version": "0.1.0",
+  "private": true,
+  "description": "KM16 knob -> web page -> Lovense Domi 2 (Web Bluetooth). Python \u2014 package.json exists only for workspace discovery.",
+  "scripts": {
+    "setup": "python3 -m venv .venv && .venv/bin/pip install -r requirements.txt",
+    "start": ".venv/bin/python web.py"
+  }
+}

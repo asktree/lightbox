@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Domibox</title>
+<style>
+  :root {
+    --bg: #15121a; --fg: #eee8f2; --dim: #8d8497; --line: #2c2633;
+    --accent: #ff4f8b; --ok: #6fdc8c; --warn: #ffb347;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; background: var(--bg); color: var(--fg);
+    font: 16px/1.4 -apple-system, system-ui, sans-serif;
+    display: grid; place-items: center; padding: 16px;
+  }
+  main { width: min(420px, 100%); display: grid; gap: 20px; }
+  h1 { font-size: 15px; letter-spacing: .12em; text-transform: uppercase; color: var(--dim); margin: 0; }
+  .status { display: flex; gap: 16px; font-size: 14px; color: var(--dim); flex-wrap: wrap; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--line); margin-right: 6px; }
+  .dot.on { background: var(--ok); }
+  .level { font-size: 96px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1; }
+  .level small { font-size: 24px; color: var(--dim); font-weight: 400; }
+  .bar { height: 14px; border-radius: 7px; background: var(--line); overflow: hidden; }
+  .bar > div { height: 100%; width: 0; background: var(--accent); transition: width .08s; }
+  .row { display: flex; gap: 10px; }
+  button {
+    flex: 1; font: inherit; font-weight: 600; padding: 14px; border-radius: 10px;
+    border: 1px solid var(--line); background: #201b27; color: var(--fg); cursor: pointer;
+  }
+  button:disabled { opacity: .4; cursor: default; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.on { border-color: var(--accent); color: var(--accent); }
+  button[data-pattern] { padding: 10px 4px; font-size: 14px; }
+  button.stop { background: #3a1622; border-color: #6b2238; }
+  .log { font: 12px ui-monospace, monospace; color: var(--dim); white-space: pre-wrap; max-height: 120px; overflow: auto; }
+  .hint { font-size: 13px; color: var(--dim); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Domibox</h1>
+  <div class="status">
+    <span><span class="dot" id="km16Dot"></span>KM16</span>
+    <span><span class="dot" id="domiDot"></span><span id="domiText">Domi not connected</span></span>
+    <span id="battery"></span>
+  </div>
+  <div class="level"><span id="level">0</span><small> / 20 · <span id="pattern">steady</span></small></div>
+  <div class="bar"><div id="bar"></div></div>
+  <button class="primary" id="connect">Connect Domi</button>
+  <div class="row">
+    <button id="down">−</button>
+    <button id="up">+</button>
+  </div>
+  <div class="row">
+    <button data-pattern="1">1 wave</button>
+    <button data-pattern="2">2 pulse</button>
+    <button data-pattern="3">3 heart</button>
+    <button data-pattern="4">4 build</button>
+  </div>
+  <button class="stop" id="stop">STOP</button>
+  <div class="hint">Knob 3 = peak strength. Keys 1–4 = patterns (press again for steady). Any other KM16 key = stop. Keyboard: ↑ ↓, 1–4, space = stop.</div>
+  <div class="log" id="log"></div>
+</main>
+<script>
+const MAX = 20;
+// Lovense UART services: <xx>300001-002[34]-4bd4-bbd5-a6920e4c5653, plus
+// the Nordic UART and fff0 on older toys. Web Bluetooth needs each one listed.
+const SERVICES = ['6e400001-b5a3-f393-e0a9-e50e24dcca9e', '0000fff0-0000-1000-8000-00805f9b34fb'];
+for (let x = 0x40; x <= 0x5f; x++)
+  for (const v of ['0023', '0024'])
+    SERVICES.push(`${x.toString(16)}300001-${v}-4bd4-bbd5-a6920e4c5653`);
+
+const $ = id => document.getElementById(id);
+let level = 0, out = 0, sent = null, tx = null, device = null, sending = false;
+
+// Patterns shape the output; the knob level is the peak. f(t) is 0..1, t in s.
+const PATTERNS = {
+  0: { name: 'steady', f: () => 1 },
+  1: { name: 'wave', f: t => 0.5 - 0.5 * Math.cos(2 * Math.PI * t / 4) },
+  2: { name: 'pulse', f: t => (t % 0.8) < 0.4 ? 1 : 0 },
+  3: { name: 'heartbeat', f: t => { const p = t % 1.2; return p < 0.15 || (p >= 0.3 && p < 0.45) ? 1 : 0; } },
+  4: { name: 'build', f: t => (t % 6) / 6 },
+};
+let pattern = 0, patternStart = performance.now();
+
+function log(msg) {
+  const el = $('log');
+  el.textContent = `${new Date().toLocaleTimeString()} ${msg}\n` + el.textContent.slice(0, 2000);
+}
+
+function setLevel(n) {
+  level = Math.max(0, Math.min(MAX, n));
+  $('level').textContent = level;
+  tick();
+}
+
+// Same pattern key again = back to steady.
+function setPattern(n) {
+  pattern = pattern === n ? 0 : n;
+  patternStart = performance.now();
+  $('pattern').textContent = PATTERNS[pattern].name;
+  document.querySelectorAll('[data-pattern]').forEach(b =>
+    b.classList.toggle('on', +b.dataset.pattern === pattern));
+  log(`pattern ${PATTERNS[pattern].name}`);
+  tick();
+}
+
+function tick() {
+  const t = (performance.now() - patternStart) / 1000;
+  out = Math.round(level * PATTERNS[pattern].f(t));
+  $('bar').style.width = `${out / MAX * 100}%`;
+  flush();
+}
+setInterval(tick, 100);
+
+async function write(cmd) {
+  if (!tx) return;
+  const data = new TextEncoder().encode(cmd);
+  if (tx.properties.writeWithoutResponse) await tx.writeValueWithoutResponse(data);
+  else await tx.writeValueWithResponse(data);
+}
+
+// Send only the latest level; one write in flight at a time.
+async function flush() {
+  if (sending || !tx || out === sent) return;
+  sending = true;
+  const n = out;
+  try { await write(`Vibrate:${n};`); sent = n; }
+  catch (e) { log(`write failed: ${e.message}`); }
+  sending = false;
+  if (out !== sent) flush();
+}
+
+async function connect() {
+  try {
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: 'LVS-' }], optionalServices: SERVICES,
+    });
+    device.addEventListener('gattserverdisconnected', () => {
+      tx = null; sent = null;
+      $('domiDot').classList.remove('on');
+      $('domiText').textContent = 'Domi disconnected';
+      log('Domi disconnected');
+    });
+    $('domiText').textContent = `connecting ${device.name}…`;
+    const server = await device.gatt.connect();
+    let rx = null;
+    for (const svc of await server.getPrimaryServices()) {
+      if (!SERVICES.includes(svc.uuid)) continue;
+      for (const ch of await svc.getCharacteristics()) {
+        if (ch.properties.notify) rx = ch;
+        else if (ch.properties.write || ch.properties.writeWithoutResponse) tx = ch;
+      }
+      if (tx) break;
+    }
+    if (!tx) throw new Error('no Lovense write characteristic found');
+    if (rx) {
+      await rx.startNotifications();
+      rx.addEventListener('characteristicvaluechanged', e => {
+        const s = new TextDecoder().decode(e.target.value);
+        log(`<- ${s}`);
+        const m = s.match(/^(\d{1,3});$/);
+        if (m) $('battery').textContent = `battery ${m[1]}%`;
+      });
+    }
+    $('domiDot').classList.add('on');
+    $('domiText').textContent = device.name;
+    log(`connected ${device.name}`);
+    sent = null;
+    setLevel(0);
+    await write('Battery;');
+  } catch (e) {
+    log(`connect failed: ${e.message}`);
+    $('domiText').textContent = 'Domi not connected';
+  }
+}
+
+function stop(why) {
+  if (why) log(`stop: ${why}`);
+  if (pattern) setPattern(pattern);
+  setLevel(0);
+}
+
+$('connect').onclick = connect;
+$('up').onclick = () => setLevel(level + 1);
+$('down').onclick = () => setLevel(level - 1);
+$('stop').onclick = () => stop('button');
+document.querySelectorAll('[data-pattern]').forEach(b => b.onclick = () => setPattern(+b.dataset.pattern));
+addEventListener('keydown', e => {
+  if (e.key === 'ArrowUp') setLevel(level + 1);
+  else if (e.key === 'ArrowDown') setLevel(level - 1);
+  else if (e.key === ' ' || e.key === 'Escape') stop('keyboard');
+  else if ('1234'.includes(e.key) && e.key.length === 1) setPattern(+e.key);
+  else return;
+  e.preventDefault();
+});
+addEventListener('pagehide', () => { if (tx) write('Vibrate:0;'); });
+
+if (!navigator.bluetooth) {
+  log('This browser has no Web Bluetooth. Use Chrome or Arc, opened as http://localhost:8766.');
+  $('connect').disabled = true;
+}
+
+// Knob events from web.py. If the stream drops, the knob is dead: stop.
+function listen() {
+  const es = new EventSource('/events');
+  es.onmessage = e => {
+    const ev = JSON.parse(e.data);
+    if (ev.type === 'up') setLevel(level + 1);
+    else if (ev.type === 'down') setLevel(level - 1);
+    else if (ev.type === 'pattern') setPattern(ev.n);
+    else if (ev.type === 'stop') stop(ev.reason || `key ${ev.key}`);
+    else if (ev.type === 'km16') {
+      $('km16Dot').classList.toggle('on', ev.connected);
+      log(`KM16 ${ev.connected ? 'connected' : 'gone'}`);
+    }
+  };
+  es.onerror = () => {
+    $('km16Dot').classList.remove('on');
+    if (level) stop('lost the knob server');
+  };
+}
+listen();
+</script>
+</body>
+</html>
