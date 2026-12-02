@@ -15,7 +15,7 @@
 // interactively, so respawning is pointless and would hammer the API.
 
 import { Router } from 'express';
-import { spawn } from 'child_process';
+import { spawn, execFileSync } from 'child_process';
 import { readFileSync, existsSync, unlinkSync, openSync, mkdirSync, statSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { homedir } from 'os';
@@ -77,13 +77,20 @@ export interface AutopilotState {
   pid_alive?: boolean; // derived: process.kill(pid, 0) check (/state only)
 }
 
-function readRawState(): any | null {
+// null = no state file. undefined = the file exists but did not parse
+// (caught mid-write). The watchdog must treat undefined as "unknown", not
+// as "no daemon": a respawn on a torn read leaked 139 daemons (Dec 2026).
+function readRawStateStrict(): any | null | undefined {
   try {
     if (!existsSync(STATE_FILE)) return null;
     return JSON.parse(readFileSync(STATE_FILE, 'utf-8'));
   } catch {
-    return null;
+    return existsSync(STATE_FILE) ? undefined : null;
   }
+}
+
+function readRawState(): any | null {
+  return readRawStateStrict() ?? null;
 }
 
 function heartbeatAge(raw: any): number {
@@ -128,6 +135,26 @@ function sleep(ms: number): Promise<void> {
   });
 }
 
+// Every live autopilot daemon, found by command line. The state file only
+// names the copy that wrote last, so it cannot find strays; this can, and
+// it also works after a tsx restart wiped our module state.
+function findAutopilotPids(): number[] {
+  try {
+    const out = execFileSync('pgrep', ['-f', 'python.* -m scraper\\.autopilot'], { encoding: 'utf-8', timeout: 2000 });
+    return out.split('\n').map((l) => parseInt(l, 10)).filter((n) => Number.isInteger(n) && n !== process.pid);
+  } catch {
+    return []; // pgrep exits 1 when nothing matches
+  }
+}
+
+// Kill every daemon except `keep`. Returns the pids it killed.
+async function reapStrays(keep?: number): Promise<number[]> {
+  const strays = findAutopilotPids().filter((p) => p !== keep);
+  await Promise.all(strays.map((p) => killPid(p)));
+  if (strays.length) console.error(`[autopilot] reaped ${strays.length} stray daemon(s): ${strays.join(', ')}`);
+  return strays;
+}
+
 // SIGTERM, wait up to KILL_WAIT_MS, escalate to SIGKILL, wait again.
 // Returns true if the pid is dead by the end.
 async function killPid(pid: number): Promise<boolean> {
@@ -144,9 +171,11 @@ async function killPid(pid: number): Promise<boolean> {
 
 // Autopilot is the Spotify playhead + auto-ingest brain; it drives no
 // lights (that's stem-sync). See GRAVESTONE.md for the dead pulse-firing
-// options this spawn used to carry.
-function spawnAutopilot(opts: { autoIngest?: boolean; prefetch?: number }): number | undefined {
+// options this spawn used to carry. Kills any copy still alive first, so
+// there is never more than one (the daemon also holds a singleton lock).
+async function spawnAutopilot(opts: { autoIngest?: boolean; prefetch?: number }): Promise<number | undefined> {
   const { autoIngest = true, prefetch = 2 } = opts;
+  await reapStrays();
 
   const args = ['-m', 'scraper.autopilot', '--prefetch', String(prefetch)];
   if (autoIngest) args.push('--auto-ingest');
@@ -180,7 +209,7 @@ function resetSupervision(): void {
   authLogged = false;
 }
 
-function respawnFromWatchdog(): void {
+async function respawnFromWatchdog(): Promise<void> {
   if (breakerTripped) return;
   if (consecutiveRespawns >= MAX_CONSECUTIVE_RESPAWNS) {
     breakerTripped = true;
@@ -191,12 +220,13 @@ function respawnFromWatchdog(): void {
     return;
   }
   consecutiveRespawns++;
-  const pid = spawnAutopilot({});
+  const pid = await spawnAutopilot({});
   console.log(`[autopilot] watchdog respawned pid=${pid} (attempt ${consecutiveRespawns}/${MAX_CONSECUTIVE_RESPAWNS})`);
 }
 
 async function watchdogTick(): Promise<void> {
-  const raw = readRawState();
+  const raw = readRawStateStrict();
+  if (raw === undefined) return; // torn read: unknown, look again next tick
   if (!desiredRunning) {
     // Adopt an already-running daemon after a dev-server restart: module
     // state resets on tsx-watch reloads, but /stop unlinks the state file,
@@ -214,6 +244,7 @@ async function watchdogTick(): Promise<void> {
 
   if (alive && age <= FRESH_AGE_S) {
     resetSupervision(); // healthy heartbeat observed → re-arm the breaker
+    await reapStrays(pid); // clean up copies an older server leaked
     return;
   }
 
@@ -222,7 +253,7 @@ async function watchdogTick(): Promise<void> {
     console.error(`[autopilot] watchdog: pid=${pid} alive but heartbeat ${Math.round(age)}s old — reaping`);
     await killPid(pid!);
     try { if (existsSync(STATE_FILE)) unlinkSync(STATE_FILE); } catch {}
-    respawnFromWatchdog();
+    await respawnFromWatchdog();
     return;
   }
 
@@ -234,7 +265,7 @@ async function watchdogTick(): Promise<void> {
     }
     return;
   }
-  respawnFromWatchdog();
+  await respawnFromWatchdog();
 }
 
 export function startAutopilotWatchdog(): void {
@@ -270,7 +301,7 @@ export async function ensureAutopilotRunning(): Promise<void> {
       authLogged = true;
       return;
     }
-    const newPid = spawnAutopilot({});
+    const newPid = await spawnAutopilot({});
     console.log(`[autopilot] daemon spawned pid=${newPid}`);
   } catch (err) {
     console.error('[autopilot] ensureAutopilotRunning failed:', err);
@@ -378,7 +409,7 @@ print("OK")
       desiredRunning = true;
       resetSupervision(); // manual start re-arms the breaker / auth latch
       const { autoIngest = true, prefetch = 2 } = req.body ?? {};
-      const pid = spawnAutopilot({ autoIngest, prefetch });
+      const pid = await spawnAutopilot({ autoIngest, prefetch });
       console.log(`[autopilot] spawned pid=${pid}${reaped != null ? ` (reaped ${reaped})` : ''}`);
       res.json(reaped != null ? { ok: true, pid, reaped } : { ok: true, pid });
     } catch (err) {
@@ -390,12 +421,14 @@ print("OK")
     desiredRunning = false;
     const current = readState();
     if (!current.pid || !isPidAlive(current.pid)) {
+      const strays = await reapStrays();
       try { if (existsSync(STATE_FILE)) unlinkSync(STATE_FILE); } catch {}
-      return res.json({ ok: true, was_running: false });
+      return res.json({ ok: true, was_running: strays.length > 0 });
     }
     try {
       console.log(`[autopilot] stopping pid=${current.pid}`);
       await killPid(current.pid); // TERM, then KILL if it's wedged
+      await reapStrays();
       // A clean exit leaves a tombstone (running:false). A SIGKILLed child
       // can't write one, so wipe a heartbeat still claiming to run.
       try {
