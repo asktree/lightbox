@@ -16,6 +16,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import signal
@@ -42,6 +43,9 @@ IDLE_POLL_INTERVAL_S = 30.0
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 STATE_DIR = _REPO_ROOT / "packages/server/data/state"
 STATE_FILE = STATE_DIR / "lightbox-autopilot.json"
+# Singleton lock. Held for the life of the process; the kernel drops it on
+# any exit, even SIGKILL. A second copy finds it held and exits at once.
+LOCK_FILE = STATE_DIR / "lightbox-autopilot.lock"
 LOG_DIR = Path.home() / ".local/state/lightbox"
 STATE_DIR.mkdir(parents=True, exist_ok=True)
 STATE_WRITE_INTERVAL_S = 0.5
@@ -52,6 +56,32 @@ MAX_CONSECUTIVE_AUTH_FAILS = 10  # then die visibly with an "auth" tombstone
 # Written at most once — first writer wins (the auth path writes its own
 # tombstone before sys.exit, and the outer handler must not clobber it).
 _tombstoned = False
+
+
+def write_state_file(state: dict) -> None:
+    """Atomic write (temp + rename). A plain write_text truncates first, so
+    the supervisor could read an empty file, see "no daemon" and spawn a
+    second copy. That race leaked 139 daemons on hearth (Dec 2026)."""
+    tmp = STATE_FILE.with_name(f"{STATE_FILE.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(state))
+        os.replace(tmp, STATE_FILE)
+    except Exception:
+        try:
+            tmp.unlink()
+        except Exception:
+            pass
+
+
+def acquire_singleton_lock():
+    """Return the open lock file, or None if another autopilot holds it."""
+    f = open(LOCK_FILE, "a")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
 
 
 def write_tombstone(exit_reason: str, last_error: str | None = None) -> None:
@@ -71,10 +101,7 @@ def write_tombstone(exit_reason: str, last_error: str | None = None) -> None:
         "updated_at": now,
         "exited_at": now,
     }
-    try:
-        STATE_FILE.write_text(json.dumps(state))
-    except Exception:
-        pass
+    write_state_file(state)
 
 
 def classify_error(e: Exception) -> tuple[str, float | None]:
@@ -307,10 +334,7 @@ def main():
             "poll_interval_s": round(poll_backoff_s, 1),
             "updated_at": time.time(),
         }
-        try:
-            STATE_FILE.write_text(json.dumps(state))
-        except Exception:
-            pass
+        write_state_file(state)
 
     while True:
         now_s = time.monotonic()
@@ -510,6 +534,12 @@ def _on_sigterm(signum, frame):
 
 
 if __name__ == "__main__":
+    _lock = acquire_singleton_lock()
+    if _lock is None:
+        # Exit before the tombstone handlers below: the state file belongs
+        # to the copy that holds the lock, and must not be clobbered.
+        print("autopilot: another copy holds the lock; exiting", file=sys.stderr)
+        sys.exit(3)
     signal.signal(signal.SIGTERM, _on_sigterm)
     try:
         main()
