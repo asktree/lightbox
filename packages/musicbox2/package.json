@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -p tsconfig.json && vite build"
+    "build": "vite build",
+    "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
     "react": "^18.3.1",
