@@ -5,7 +5,8 @@
   "scripts": {
     "dev": "vite & vite --mode roommate & wait",
     "dev:roommate": "vite --mode roommate",
-    "build": "tsc -b && vite build",
+    "build": "vite build",
+    "typecheck": "tsc -b",
     "preview": "vite preview"
   },
   "dependencies": {
